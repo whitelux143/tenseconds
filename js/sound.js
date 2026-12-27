@@ -2,7 +2,7 @@
 // 再生にはWeb Audioを使う。iPhoneでは<audio>の音量をページ側から変えられず、
 // BGMと効果音の音量を別々にできないため。
 // 音の失敗でゲームを止めないよう、例外はすべてここで受け止める。
-import { SOUND_FILES, BGM_FILES } from "./sound-config.js?v=2";
+import { SOUND_FILES, BGM_FILES } from "./sound-config.js?v=3";
 
 let KEY = "tenseconds:sound";
 // on・volume は効果音、bgm・bgmVolume はBGM
