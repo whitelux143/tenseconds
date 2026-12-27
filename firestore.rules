@@ -26,11 +26,15 @@ service cloud.firestore {
       return tournament(tid).phase == 'open';
     }
 
-    // 発表が確定し、かつ発表予定時刻（サーバー時計）を過ぎたか
+    // 参加者が全員分の結果を読んでよいか
+    // ・下位からの発表（showがある大会）：最後の組まで発表し終えてから
+    // ・以前の方式で発表した大会（showがない）：これまでどおり発表予定時刻を過ぎてから
     function isRevealed(tid) {
       let t = tournament(tid);
       return t.phase == 'published'
-        && request.time >= t.finalizedAt + duration.value(t.revealDelaySec, 's');
+        && (('show' in t && t.show.step > t.show.total)
+          || (!('show' in t)
+            && request.time >= t.finalizedAt + duration.value(t.revealDelaySec, 's')));
     }
 
     // ---------- 端末の時計のずれを測るための記録（本人だけ） ----------
@@ -163,7 +167,7 @@ service cloud.firestore {
         allow read, write: if isAdmin();
       }
 
-      // ---------- 発表用の結果：発表予定時刻を過ぎるまで管理者だけ ----------
+      // ---------- 発表用の結果：全順位の表示まで管理者だけ ----------
       match /results/{id} {
         allow get: if isAdmin() || (signedIn() && isRevealed(tid));
         allow list, write: if isAdmin();

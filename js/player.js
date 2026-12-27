@@ -1,18 +1,22 @@
 // 参加者画面
 import {
   connect, signInAnonymously, collection, doc, getDocFromServer, onSnapshot, serverTimestamp
-} from "./firebase.js";
+} from "./firebase.js?v=2";
 import {
-  AppError, askConfirm, clockText, explain, formatCs, formatDiff, h, keepAwake, measureClockOffset,
-  msToCs, resultList, revealAtMs, sleep, toast, transact, withTimeout
-} from "./common.js";
-import { sound } from "./sound.js";
+  AppError, clockText, explain, formatCs, formatDiff, h, keepAwake, measureClockOffset,
+  msToCs, onReturn, reconnect, resultList, revealAtMs, sleep, toast, transact, withTimeout
+} from "./common.js?v=2";
+import { groupView, isAll, nextAtMs, showSounds } from "./show.js?v=2";
+import { soundControls, testButton } from "./sound-ui.js?v=2";
+import { sound } from "./sound.js?v=2";
 
 const SHOW_UNTIL_MS = 3000;   // この時間を過ぎたら経過時間を隠す
 const MIN_STOP_MS = 1000;     // 押し間違い防止：1秒未満のストップは無視
 const MAX_MS = 60000;         // 60秒押されなければ中断扱い
 const COUNT_STEP_MS = 600;    // 開始前「3・2・1」の間隔
 const DRUMROLL_MS = 4000;
+
+sound.init("tenseconds:sound");
 
 const $app = document.getElementById("app");
 const $who = document.getElementById("who");
@@ -101,7 +105,9 @@ function listen() {
     S.t = s.exists() ? s.data() : null;
     // 発表の取り消し・やり直しがあったら、古い結果を捨てる
     const at = S.t?.phase === "published" ? revealAtMs(S.t) : null;
+    sound.setOnlyVenue(S.t?.soundMode === "venue");
     if (at !== S.resultsAt) { S.resultsAt = at; S.results = null; S.revealError = null; drumPlayed = false; }
+    showSounds(S.t, S.offset);
     render();
   }, fail);
   onSnapshot(collection(db, "tournaments", tid, "players"), opt, (s) => {
@@ -132,13 +138,21 @@ function released() {
 const me = () => (S.claim && S.players?.get(S.claim.pid)) || null;
 const counted = () => [...S.players.values()].filter((p) => !p.excluded);
 
+// ---------- 場面に合うBGM ----------
+function bgmScene(m) {
+  if (!S.t || !S.players) return null;
+  if (S.t.phase === "published") return "result";
+  return m && ["done", "interrupted"].includes(m.stage) ? "waiting" : "reception";
+}
+
 // ---------- どの画面を出すか ----------
 function render(force = false) {
   const m = me();
   $who.textContent = m ? `${m.name}さん` : (S.t?.name || "10秒ぴったりチャレンジ");
   $soundBtn.hidden = !sound.chosen || !!game;
-  $soundBtn.textContent = sound.on ? "音あり" : "音なし";
+  $soundBtn.textContent = sound.on || sound.bgm ? "音あり" : "音なし";
   if (game) return; // 計測中は画面を差し替えない
+  sound.setScene(bgmScene(m));
 
   const v = decide(m);
   const key = JSON.stringify(v.key);
@@ -208,7 +222,8 @@ function viewSound() {
       h("p", {}, "あとから右上のボタンで変えられます。計測中の10秒間は、どちらを選んでも無音です。"),
       h("div", { class: "stack" },
         h("button", { type: "button", class: "btn btn-main", onclick: () => pick(true) }, "音あり"),
-        h("button", { type: "button", class: "btn btn-sub", onclick: () => pick(false) }, "音なし")))]
+        h("button", { type: "button", class: "btn btn-sub", onclick: () => pick(false) }, "音なし")),
+      h("hr"), testButton())]
   };
 }
 
@@ -550,6 +565,11 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) abortGame("hidden");
   else if (job?.state === "failed") runJob(); // 戻ってきたら未送信分を送る
 });
+onReturn(async () => {
+  if (game || !S.uid) return;
+  await reconnect(db);
+  if (S.revealError) { S.revealError = null; render(true); }
+});
 window.addEventListener("pagehide", () => abortGame("hidden"));
 
 // ---------- 送信（何度送っても同じ結果になる） ----------
@@ -661,19 +681,74 @@ async function waitFor(ok) {
 }
 
 // ---------- 発表 ----------
+// 下位から1組ずつ。今どこまで発表したかは管理画面が決め、大会の情報として届く
 function viewReveal(m) {
-  const at = revealAtMs(S.t);
-  const late = m && !m.excluded && m.stage !== "done";
-  if (S.results) {
+  if (!S.t.show) return viewRevealAtOnce(m);
+  keepAwake(true);
+  startShowTimer();
+  const { step, total, paused, revealed } = S.t.show;
+  if (isAll(S.t)) {
+    if (S.results) return viewRanking(m);
+    if (!S.revealError) fetchResults(0);
     return {
-      key: ["results", at],
-      tone: "result",
-      build: () => [h("section", { class: "panel" },
-        h("h1", { class: "center" }, S.t.name, h("br"), "結果発表"),
-        resultList(S.results, S.claim?.pid),
-        late ? h("p", { class: "notice" }, "あなたの記録は発表の確定までに届かなかったため、順位に入っていません。") : null)]
+      key: ["final", !!S.revealError], tone: "result",
+      build: () => [h("section", { class: "panel center" }, h("h1", {}, "全員の順位"),
+        S.revealError ? h("p", { class: "notice" }, explain(S.revealError)) : h("p", { class: "loading" }, "受け取っています…"),
+        S.revealError ? btn("もう一度読み込む", () => { S.revealError = null; render(true); }) : null)]
     };
   }
+  if (step === 0) {
+    const num = h("p", { class: "reveal-num", role: "timer" });
+    return {
+      key: ["before", paused], tone: "result",
+      build: () => [h("section", { class: "panel center" },
+        h("h1", {}, paused ? "集計が終わりました" : "まもなく結果発表"),
+        paused ? h("p", {}, "発表が始まるまで、このままお待ちください。") : num,
+        paused ? null : h("p", {}, `発表予定　${clockText(nextAtMs(S.t) - S.offset)}`),
+        h("p", { class: "sub" }, "下位から順に発表します。"))],
+      update: () => {
+        const left = Math.ceil((nextAtMs(S.t) - Date.now() - S.offset) / 1000);
+        num.textContent = left > 0 ? String(left) : "…";
+      }
+    };
+  }
+  const group = revealed[step - 1];
+  const past = revealed.slice(0, step - 1).reverse();
+  return {
+    key: ["group", S.resultsAt, step], tone: "result",
+    build: () => [
+      h("section", { class: "panel center", "aria-live": "polite" }, groupView(group, S.claim?.pid),
+        h("p", { class: "sub" }, step === total ? "このあと、全員の順位を表示します。" : `あと${total - step}組`)),
+      past.length ? h("section", { class: "panel" }, h("h2", {}, "ここまでの発表"),
+        resultList({ rows: past.flatMap((g) => g.rows), noRecord: [] }, S.claim?.pid)) : null].filter(Boolean)
+  };
+}
+
+function viewRanking(m) {
+  const late = m && !m.excluded && m.stage !== "done";
+  return {
+    key: ["results", S.resultsAt],
+    tone: "result",
+    build: () => [h("section", { class: "panel is-final" },
+      h("h1", { class: "center" }, S.t.name, h("br"), "全員の順位"),
+      resultList(S.results, S.claim?.pid),
+      late ? h("p", { class: "notice" }, "あなたの記録は発表の確定までに届かなかったため、順位に入っていません。") : null)]
+  };
+}
+
+let showTimer = null;
+function startShowTimer() {
+  showTimer ||= setInterval(() => {
+    if (S.t?.phase !== "published" || !S.t.show || isAll(S.t)) { clearInterval(showTimer); showTimer = null; return; }
+    showSounds(S.t, S.offset);
+    render();
+  }, 200);
+}
+
+// 以前の方式（全順位を一度に表示）で発表した大会
+function viewRevealAtOnce(m) {
+  const at = revealAtMs(S.t);
+  if (S.results) return viewRanking(m);
   startRevealTimer(at);
   const num = h("p", { class: "reveal-num", role: "timer" });
   const status = h("p", { class: "sub" });
@@ -697,7 +772,7 @@ function startRevealTimer(at) {
   if (revealTimer) return;
   keepAwake(true);
   revealTimer = setInterval(() => {
-    if (S.t?.phase !== "published" || revealAtMs(S.t) !== at) { stopRevealTimer(); return render(); } // 取り消し
+    if (S.t?.phase !== "published" || S.t.show || revealAtMs(S.t) !== at) { stopRevealTimer(); return render(); } // 取り消し
     const left = at - Date.now() - S.offset;
     if (left <= DRUMROLL_MS && left > 0 && !drumPlayed) { drumPlayed = true; sound.play("drumroll"); }
     render();
@@ -710,6 +785,7 @@ let fetching = false;
 async function fetchResults(at) {
   if (fetching) return;
   fetching = true;
+  const run = S.resultsAt;
   const live = Date.now() + S.offset - at < 8000;
   try {
     // 端末とサーバーの時計がわずかにずれていると一度断られることがあるため、10回まで試す
@@ -717,17 +793,16 @@ async function fetchResults(at) {
       try {
         const s = await withTimeout(getDocFromServer(doc(db, "tournaments", tid, "results", "final")));
         if (!s.exists()) throw new AppError("missing", "結果の発表が取り消されたか、準備中です。");
-        S.results = s.data();
+        if (run === S.resultsAt) S.results = s.data(); // 待つ間に取り消されていたら捨てる
         break;
       } catch (e) {
         if (i >= 9 || S.t?.phase !== "published") throw e;
         await sleep(1000);
       }
     }
-    sound.stopAll();
-    if (live) sound.play("fanfare");
+    if (live) { sound.stopSfx(); sound.play("fanfare"); }
   } catch (e) {
-    S.revealError = e;
+    if (run === S.resultsAt) S.revealError = e;
   }
   fetching = false;
   render();
@@ -735,17 +810,11 @@ async function fetchResults(at) {
 
 // ---------- 音の設定 ----------
 function openSoundDialog() {
-  const slider = h("input", { type: "range", min: 0, max: 100, value: Math.round(sound.volume * 100), id: "vol" });
-  const mute = h("button", { type: "button", class: "btn btn-sub" });
-  const sync = () => { mute.textContent = sound.on ? "消音する" : "音を出す"; slider.disabled = !sound.on; };
-  mute.addEventListener("click", () => { sound.setOn(!sound.on); sync(); sound.play("tap"); render(); });
-  slider.addEventListener("input", () => sound.setVolume(slider.value / 100));
-  slider.addEventListener("change", () => sound.play("tap"));
-  sync();
   const dlg = h("dialog", { class: "dialog" },
-    h("h2", {}, "音の設定"), mute,
-    h("label", { for: "vol", class: "field" }, "音量", slider),
-    h("p", { class: "sub" }, "音が出ないときは、スマホ本体の音量と消音（マナー）モードも確認してください。"),
+    h("h2", {}, "音の設定"),
+    sound.onlyVenue ? h("p", { class: "keep-open" }, "この大会では、BGMと発表の音は会場の端末から流れます。このスマホでは操作の音だけが鳴ります。") : null,
+    soundControls(render),
+    h("p", { class: "sub" }, "計測中は、設定にかかわらず無音になります。"),
     h("button", { type: "button", class: "btn btn-main", onclick: () => dlg.close() }, "閉じる"));
   dlg.addEventListener("close", () => dlg.remove());
   document.body.append(dlg);

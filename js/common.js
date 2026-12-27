@@ -1,5 +1,5 @@
 // 参加者画面と管理画面の両方で使う部品
-import { doc, getDocFromServer, runTransaction, serverTimestamp, setDoc } from "./firebase.js";
+import { disableNetwork, doc, enableNetwork, getDocFromServer, runTransaction, serverTimestamp, setDoc } from "./firebase.js?v=2";
 
 export const TARGET_CS = 1000; // 10.00秒（1/100秒単位の整数）
 
@@ -109,6 +109,30 @@ export async function transact(db, fn) {
     await sleep(150 + Math.random() * 350);
     return run();
   }
+}
+
+// 画面ロックやアプリ切り替えのあと、受信が止まったままになることがある。
+// 接続を張り直し、購読中の内容をサーバーから取り直す。
+let reconnecting = null;
+export function reconnect(db) {
+  reconnecting ||= (async () => {
+    try { await withTimeout(disableNetwork(db), 3000); } catch { /* 続ける */ }
+    try { await withTimeout(enableNetwork(db), 3000); } catch { /* SDKが自動で再接続する */ }
+    reconnecting = null;
+  })();
+  return reconnecting;
+}
+// 画面に戻ったとき・通信が戻ったときに1回だけ呼ぶ
+export function onReturn(fn) {
+  let leftAt = 0;
+  let last = 0;
+  const run = () => { if (Date.now() - last > 1500) { last = Date.now(); fn(); } };
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) leftAt = Date.now();
+    else if (leftAt) { leftAt = 0; run(); }
+  });
+  window.addEventListener("pageshow", (e) => { if (e.persisted) run(); });
+  window.addEventListener("online", run);
 }
 
 export function explain(e) {
