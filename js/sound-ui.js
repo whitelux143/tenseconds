@@ -1,6 +1,6 @@
 // 音の設定（参加者画面と管理画面で共通）
-import { h } from "./common.js?v=2";
-import { sound } from "./sound.js?v=2";
+import { h } from "./common.js?v=3";
+import { sound } from "./sound.js?v=3";
 
 export const SOUND_HELP = "音が出ない場合は、消音モード・音量・接続先（Bluetoothのイヤホンやスピーカー）を確認してください。";
 

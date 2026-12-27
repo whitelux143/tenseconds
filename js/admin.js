@@ -2,15 +2,15 @@
 import {
   connect, collection, deleteField, doc, getDocsFromServer, onAuthStateChanged, onSnapshot, orderBy, query,
   serverTimestamp, signInWithEmailAndPassword, signOut, updateDoc, writeBatch
-} from "./firebase.js?v=2";
-import { ADMIN_UID } from "./config.js?v=2";
+} from "./firebase.js?v=3";
+import { ADMIN_UID } from "./config.js?v=3";
 import {
   AppError, askConfirm, clockText, explain, formatCs, formatDiff, h, keepAwake, measureClockOffset,
-  onReturn, rankRows, reconnect, resultList, revealAtMs, toast, transact, withTimeout
-} from "./common.js?v=2";
-import { STEP_SEC, TOP_SEC, groupRows, isAll, nextAtMs, showSounds } from "./show.js?v=2";
-import { sound } from "./sound.js?v=2";
-import { soundControls } from "./sound-ui.js?v=2";
+  onReturn, peek, rankRows, reconnect, resultList, revealAtMs, toast, transact, withTimeout
+} from "./common.js?v=3";
+import { STEP_SEC, TOP_SEC, groupRows, isAll, nextAtMs, overdue, phaseKey, showSounds } from "./show.js?v=3";
+import { sound } from "./sound.js?v=3";
+import { soundControls } from "./sound-ui.js?v=3";
 
 sound.init("tenseconds:sound:admin");
 
@@ -193,16 +193,14 @@ function showTournament(tid) {
       if (!s.metadata.fromCache) $app.replaceChildren(h("section", { class: "panel" }, h("h1", {}, "大会が見つかりません"), backButton()));
       return;
     }
-    d.t = s.data();
     d.tLive = !s.metadata.fromCache;
-    if (d.t.show?.step !== d.stepSeen) { d.stepSeen = d.t.show?.step; d.stepSeenAt = d.stepSeen > 0 ? Date.now() : 0; }
-    showSounds(d.t, offset);
+    if (d.tLive || !d.t) setData(d, s.data()); // 手元の控えで新しい内容を上書きしない
     onData();
   }, fail));
   unsubs.push(onSnapshot(query(sub(tid, "players"), orderBy("order")), opt, (s) => {
     if (D !== d || (s.empty && s.metadata.fromCache)) return;
-    d.players = s.docs.map((x) => ({ pid: x.id, ...x.data() }));
     d.pLive = !s.metadata.fromCache;
+    if (d.pLive || !d.players) { d.players = s.docs.map((x) => ({ pid: x.id, ...x.data() })); d.checkedAt = Date.now(); }
     onData();
   }, fail));
   unsubs.push(onSnapshot(sub(tid, "records"), opt, (s) => {
@@ -218,6 +216,47 @@ function showTournament(tid) {
 
   clockTimer = setInterval(tick, 250); // 時計の表示と「次の順位へ」の時刻合わせ
   keepAwake(true);
+}
+
+function setData(d, t) {
+  d.t = t;
+  d.checkedAt = Date.now();
+  if (t.show?.step !== d.stepSeen) { d.stepSeen = t.show?.step; d.stepSeenAt = d.stepSeen > 0 ? Date.now() : 0; }
+  showSounds(t, offset);
+}
+
+// 自動の知らせが止まったときの備え：大会と参加者の状況を直接読む
+async function checkNow() {
+  const d = D;
+  if (!d?.t || !d.players || d.checking) return;
+  d.checking = true;
+  d.checkedAt = Date.now();
+  try {
+    const open = d.t.phase === "open";
+    const [ts, rs, ...ps] = await peek(db, [tRef(d.tid), subDoc(d.tid, "results", "final"),
+      ...(open ? d.t.playerIds.map((id) => subDoc(d.tid, "players", id)) : [])]);
+    if (D === d && ts.exists()) {
+      const brief = (list) => JSON.stringify(list.map((p) => [p.pid, p.stage, p.claimUid, p.excluded, p.name, p.attemptId]));
+      const people = ps.filter((s) => s.exists()).map((s) => ({ pid: s.id, ...s.data() })).sort((a, b) => a.order - b.order);
+      const changed = phaseKey(ts.data()) !== phaseKey(d.t) || (open && brief(people) !== brief(d.players)) || (rs.exists() && !d.result);
+      if (changed) {
+        setData(d, ts.data());
+        if (open) d.players = people;
+        d.result = rs.exists() ? rs.data() : null;
+        onData();
+        reconnect(db);
+      }
+    }
+  } catch { /* 次の機会に確かめる */ }
+  d.checking = false;
+}
+function watch(d) {
+  if (document.hidden || d.stepping || (d.t.phase === "published" && (!d.t.show || (isAll(d.t) && d.result)))) return;
+  const late = overdue(d.t, offset) || (d.t.phase === "published" && !d.result);
+  if (!late) d.lateTries = 0;
+  if (Date.now() - (d.checkedAt || 0) < (late ? Math.min(30000, 2500 * 2 ** (d.lateTries || 0)) : 30000)) return;
+  if (late) d.lateTries = (d.lateTries || 0) + 1;
+  checkNow();
 }
 
 const backButton = () => h("button", { type: "button", class: "btn btn-sub", onclick: () => go(null) }, "大会の一覧に戻る");
@@ -521,6 +560,7 @@ function tick() {
   if (!d?.t || !d.players) return;
   showSounds(d.t, offset);
   paint();
+  watch(d);
   const show = d.t.phase === "published" && d.t.show;
   if (!show || show.paused || isAll(d.t) || !d.live || d.stepping || Date.now() < d.stepRetryAt) return;
   // 画面ロックなどで何組分も遅れていても、進めるのは1組ずつ
@@ -531,7 +571,7 @@ async function refresh() {
   const d = D;
   if (!d) return;
   await reconnect(db);
-  if (D === d) { d.stepRetryAt = 0; onData(); }
+  if (D === d) { d.stepRetryAt = 0; onData(); checkNow(); }
 }
 onReturn(refresh);
 

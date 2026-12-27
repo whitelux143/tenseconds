@@ -1,14 +1,14 @@
 // 参加者画面
 import {
-  connect, signInAnonymously, collection, doc, getDocFromServer, onSnapshot, serverTimestamp
-} from "./firebase.js?v=2";
+  connect, signInAnonymously, collection, doc, onSnapshot, serverTimestamp
+} from "./firebase.js?v=3";
 import {
   AppError, clockText, explain, formatCs, formatDiff, h, keepAwake, measureClockOffset,
-  msToCs, onReturn, reconnect, resultList, revealAtMs, sleep, toast, transact, withTimeout
-} from "./common.js?v=2";
-import { groupView, isAll, nextAtMs, showSounds } from "./show.js?v=2";
-import { soundControls, testButton } from "./sound-ui.js?v=2";
-import { sound } from "./sound.js?v=2";
+  msToCs, onReturn, peek, reconnect, resultList, revealAtMs, sleep, toast, transact, withTimeout
+} from "./common.js?v=3";
+import { groupView, isAll, nextAtMs, overdue, phaseKey, showSounds } from "./show.js?v=3";
+import { soundControls, testButton } from "./sound-ui.js?v=3";
+import { sound } from "./sound.js?v=3";
 
 const SHOW_UNTIL_MS = 3000;   // この時間を過ぎたら経過時間を隠す
 const MIN_STOP_MS = 1000;     // 押し間違い防止：1秒未満のストップは無視
@@ -36,6 +36,7 @@ let viewKey = "";
 let viewUpdate = null;
 let revealTimer = null;
 let drumPlayed = false;
+let checkedAt = 0;     // 最後にサーバーの内容を受け取った時刻
 const mem = {};      // 端末保存が使えないときの控え
 
 const tRef = () => doc(db, "tournaments", tid);
@@ -101,17 +102,12 @@ function listen() {
   // 通信できていないときの「データなし」は信用しない（fromCache）
   onSnapshot(tRef(), opt, (s) => {
     $net.hidden = !s.metadata.fromCache || S.t === undefined;
-    if (s.metadata.fromCache && !s.exists()) return;
-    S.t = s.exists() ? s.data() : null;
-    // 発表の取り消し・やり直しがあったら、古い結果を捨てる
-    const at = S.t?.phase === "published" ? revealAtMs(S.t) : null;
-    sound.setOnlyVenue(S.t?.soundMode === "venue");
-    if (at !== S.resultsAt) { S.resultsAt = at; S.results = null; S.revealError = null; drumPlayed = false; }
-    showSounds(S.t, S.offset);
-    render();
+    if (s.metadata.fromCache && (S.t || !s.exists())) return; // 手元の控えで新しい内容を上書きしない
+    setTournament(s.exists() ? s.data() : null);
   }, fail);
   onSnapshot(collection(db, "tournaments", tid, "players"), opt, (s) => {
-    if (s.metadata.fromCache && s.empty) return;
+    if (s.metadata.fromCache && (S.players || s.empty)) return;
+    checkedAt = Date.now();
     S.players = new Map(s.docs.map((d) => [d.id, { pid: d.id, ...d.data() }]));
     const m = me();
     if (m?.stage === "done") S.sentWait = false;
@@ -125,6 +121,61 @@ function listen() {
     render();
   }, fail);
 }
+
+function setTournament(t) {
+  S.t = t;
+  checkedAt = Date.now();
+  // 発表の取り消し・やり直しがあったら、古い結果を捨てる
+  const at = t?.phase === "published" ? revealAtMs(t) : null;
+  sound.setOnlyVenue(t?.soundMode === "venue");
+  if (at !== S.resultsAt) { S.resultsAt = at; S.results = null; S.revealError = null; drumPlayed = false; }
+  showSounds(t, S.offset);
+  render();
+}
+
+// ---------- 自動の知らせが止まったときの備え ----------
+// 待っている間だけ、30秒に1回、大会と自分の状況を直接確かめる。
+// 発表中に次の順位が来ないときは早めに確かめ、だめなら間隔を広げる。
+let checking = false;
+let lateTries = 0;
+setInterval(() => {
+  if (game || S.busy || job || document.hidden || !S.uid || !S.t || !S.players) return;
+  if (S.t.phase === "published" && (!S.t.show || isAll(S.t))) return; // もう変わらない
+  const waiting = S.t.phase === "published" || ["done", "interrupted"].includes(me()?.stage);
+  const late = overdue(S.t, S.offset);
+  if (!late) lateTries = 0;
+  const every = late ? Math.min(30000, 2500 * 2 ** lateTries) : 30000;
+  if (waiting && Date.now() - checkedAt >= every) { if (late) lateTries++; checkNow(); }
+}, 1000);
+
+async function checkNow() {
+  if (checking || game) return;
+  checking = true;
+  checkedAt = Date.now();
+  try {
+    const pid = S.claim?.pid;
+    const [t, p] = await peek(db, [tRef(), ...(pid ? [pRef(pid)] : [])]);
+    let changed = false;
+    if (!game && phaseKey(t.data()) !== phaseKey(S.t)) { changed = true; setTournament(t.exists() ? t.data() : null); }
+    if (!game && p?.exists()) {
+      const now = p.data();
+      const old = S.players.get(pid);
+      if (["stage", "attemptId", "claimUid", "excluded", "retryCount"].some((k) => now[k] !== old?.[k])) {
+        changed = true;
+        S.players.set(pid, { pid, ...now });
+        render();
+      }
+    }
+    if (changed) reconnect(db); // 知らせが止まっていたので、つなぎ直す
+  } catch { /* 次の機会に確かめる */ }
+  checking = false;
+}
+const refreshBtn = () => h("button", { type: "button", class: "link-btn", onclick: async (e) => {
+  e.target.disabled = true;
+  await checkNow();
+  await reconnect(db);
+  e.target.disabled = false;
+} }, "画面が変わらないときは、ここを押す");
 
 function released() {
   if (game) endGame();
@@ -194,7 +245,7 @@ function decide(m) {
   }
   if (m.excluded) return simple("excluded", "今回は対象外になっています", "間違いの場合は、管理者に声をかけてください。");
   if (m.stage === "interrupted") return simple("interrupted", "中断しました",
-    "本番の途中で画面が離れたため、記録は残っていません。管理者に再挑戦の許可をお願いしています。許可が出ると、この画面が自動で切り替わります。");
+    "本番の途中で画面が離れたため、記録は残っていません。管理者に再挑戦の許可をお願いしています。許可が出ると、この画面が自動で切り替わります。", refreshBtn());
   if (m.stage === "practicing" && local.practiceCs != null) { startJob("practice"); return viewJob(m); }
   if (m.stage === "waiting" || m.stage === "practicing") return viewPractice(m);
   if (m.stage === "practiced") return S.confirmMain ? viewMainConfirm(m) : viewPracticed(m, local.practiceCs);
@@ -328,7 +379,7 @@ function viewDone(m) {
       h("h1", { class: "done-title" }, "完了"),
       h("p", {}, "本番の記録を保存しました。結果は全員の発表までお楽しみに。"),
       count,
-      h("p", { class: "sub" }, "この画面のまま待つと、発表が自動で始まります。"))],
+      h("p", { class: "sub" }, "この画面のまま待つと、発表が自動で始まります。"), refreshBtn())],
     update: () => { count.textContent = progressText(); keepAwake(true); }
   };
 }
@@ -568,6 +619,7 @@ document.addEventListener("visibilitychange", () => {
 onReturn(async () => {
   if (game || !S.uid) return;
   await reconnect(db);
+  checkNow();
   if (S.revealError) { S.revealError = null; render(true); }
 });
 window.addEventListener("pagehide", () => abortGame("hidden"));
@@ -705,7 +757,7 @@ function viewReveal(m) {
         h("h1", {}, paused ? "集計が終わりました" : "まもなく結果発表"),
         paused ? h("p", {}, "発表が始まるまで、このままお待ちください。") : num,
         paused ? null : h("p", {}, `発表予定　${clockText(nextAtMs(S.t) - S.offset)}`),
-        h("p", { class: "sub" }, "下位から順に発表します。"))],
+        h("p", { class: "sub" }, "下位から順に発表します。"), refreshBtn())],
       update: () => {
         const left = Math.ceil((nextAtMs(S.t) - Date.now() - S.offset) / 1000);
         num.textContent = left > 0 ? String(left) : "…";
@@ -791,7 +843,7 @@ async function fetchResults(at) {
     // 端末とサーバーの時計がわずかにずれていると一度断られることがあるため、10回まで試す
     for (let i = 0; ; i++) {
       try {
-        const s = await withTimeout(getDocFromServer(doc(db, "tournaments", tid, "results", "final")));
+        const s = (await peek(db, [doc(db, "tournaments", tid, "results", "final")]))[0];
         if (!s.exists()) throw new AppError("missing", "結果の発表が取り消されたか、準備中です。");
         if (run === S.resultsAt) S.results = s.data(); // 待つ間に取り消されていたら捨てる
         break;

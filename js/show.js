@@ -1,6 +1,6 @@
 // 下位から1組ずつの結果発表。参加者画面と管理画面で同じ計算を使う
-import { formatCs, formatDiff, h, revealAtMs } from "./common.js?v=2";
-import { sound } from "./sound.js?v=2";
+import { formatCs, formatDiff, h, revealAtMs } from "./common.js?v=3";
+import { sound } from "./sound.js?v=3";
 
 export const STEP_SEC = 4; // 通常の1組（初期値）
 export const TOP_SEC = 7;  // 上位3組（初期値）
@@ -37,6 +37,12 @@ export function groupView(group, myPid) {
       h("p", { class: "group-diff" }, formatDiff(r.cs)))),
     mine ? h("p", { class: "group-me" }, "あなたの順位です") : null);
 }
+
+// 発表の進み具合が同じかどうか
+export const phaseKey = (t) => JSON.stringify([t?.phase, t?.finalizedAt?.toMillis?.(), t?.show?.step, t?.show?.paused, t?.soundMode]);
+// 次へ進む予定の時刻を過ぎているか
+export const overdue = (t, offset) => t?.phase === "published" && !!t.show && !t.show.paused && !isAll(t)
+  && Date.now() + offset > nextAtMs(t) + 2500;
 
 // 発表の進み具合に合わせた音。開き直したときに、過ぎた分の音は鳴らさない
 let seen = null;

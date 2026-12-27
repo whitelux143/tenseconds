@@ -1,5 +1,5 @@
 // 参加者画面と管理画面の両方で使う部品
-import { disableNetwork, doc, enableNetwork, getDocFromServer, runTransaction, serverTimestamp, setDoc } from "./firebase.js?v=2";
+import { disableNetwork, doc, enableNetwork, runTransaction, serverTimestamp, setDoc } from "./firebase.js?v=3";
 
 export const TARGET_CS = 1000; // 10.00秒（1/100秒単位の整数）
 
@@ -135,6 +135,22 @@ export function onReturn(fn) {
   window.addEventListener("online", run);
 }
 
+// 「自動の知らせ」とは別の通信で、今の内容を1回だけ直接読む。
+// 知らせが止まっていても使える。何も書き込まずに終える。
+export async function peek(db, refs) {
+  let snaps = null;
+  const stop = new Error("peek");
+  try {
+    await withTimeout(runTransaction(db, async (tx) => {
+      snaps = await Promise.all(refs.map((r) => tx.get(r)));
+      throw stop;
+    }), 8000);
+  } catch (e) {
+    if (e !== stop) throw e;
+  }
+  return snaps;
+}
+
 export function explain(e) {
   if (e instanceof AppError) return e.message;
   const table = {
@@ -160,7 +176,7 @@ export async function measureClockOffset(db, uid) {
     const a = Date.now();
     await withTimeout(setDoc(ref, { at: serverTimestamp() }), 8000);
     const b = Date.now();
-    const snap = await withTimeout(getDocFromServer(ref), 8000);
+    const [snap] = await peek(db, [ref]);
     return snap.data().at.toMillis() - (a + b) / 2;
   } catch {
     return 0;
