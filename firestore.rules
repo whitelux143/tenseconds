@@ -1,0 +1,175 @@
+rules_version = '2';
+
+// 10秒ぴったりチャレンジ 用 Firestore セキュリティルール
+// Firebaseコンソール → Firestore → ルール に「全文を貼り付けて」公開してください。
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- 共通の判定 ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // 指定したUIDで、かつメール／パスワードでログインした人だけが管理者
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.uid == 'AbT4pl6rf7b2JSAzoG21EsDX8g82'
+        && request.auth.token.firebase.sign_in_provider == 'password';
+    }
+
+    function tournament(tid) {
+      return get(/databases/$(database)/documents/tournaments/$(tid)).data;
+    }
+
+    function isOpen(tid) {
+      return tournament(tid).phase == 'open';
+    }
+
+    // 発表が確定し、かつ発表予定時刻（サーバー時計）を過ぎたか
+    function isRevealed(tid) {
+      let t = tournament(tid);
+      return t.phase == 'published'
+        && request.time >= t.finalizedAt + duration.value(t.revealDelaySec, 's');
+    }
+
+    // ---------- 端末の時計のずれを測るための記録（本人だけ） ----------
+    match /clocks/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['at'])
+        && request.resource.data.at == request.time;
+    }
+
+    match /tournaments/{tid} {
+      // URLを知っている人は大会名などを読める。一覧は管理者だけ
+      allow get: if signedIn();
+      allow list, delete: if isAdmin();
+      allow create, update: if isAdmin()
+        && request.resource.data.playerIds.size() >= 2
+        && request.resource.data.playerIds.size() <= 20;
+
+      // ---------- 参加者の進行状況（公開してよい情報だけ） ----------
+      match /players/{pid} {
+        function uid() { return request.auth.uid; }
+        function before() { return resource.data; }
+        function after() { return request.resource.data; }
+
+        function onlyChanged(fields) {
+          return after().diff(before()).affectedKeys().hasOnly(fields);
+        }
+
+        // 名前の確保：空いている名前だけ。自分の受付票と必ず同時に書く
+        function isClaim() {
+          return before().claimUid == null
+            && before().excluded == false
+            && onlyChanged(['claimUid', 'claimedAt', 'stageAt'])
+            && after().claimUid == uid()
+            && after().claimedAt == request.time
+            && after().stageAt == request.time
+            && getAfter(/databases/$(database)/documents/tournaments/$(tid)/claims/$(uid())).data.pid == pid;
+        }
+
+        function isMine() {
+          return before().claimUid == uid() && after().stageAt == request.time;
+        }
+
+        function isPracticeStart() {
+          return before().stage == 'waiting' && after().stage == 'practicing'
+            && before().excluded == false
+            && onlyChanged(['stage', 'stageAt']);
+        }
+
+        function isPracticeEnd() {
+          return before().stage == 'practicing' && after().stage == 'practiced'
+            && onlyChanged(['stage', 'stageAt']);
+        }
+
+        // 本番開始：練習終了の状態から1回だけ
+        function isMainStart() {
+          return before().stage == 'practiced' && after().stage == 'playing'
+            && before().excluded == false
+            && onlyChanged(['stage', 'stageAt', 'attemptId', 'startedAt'])
+            && after().attemptId is string
+            && after().attemptId.size() >= 16 && after().attemptId.size() <= 64
+            && after().startedAt == request.time;
+        }
+
+        function isInterrupted() {
+          return before().stage == 'playing' && after().stage == 'interrupted'
+            && onlyChanged(['stage', 'stageAt']);
+        }
+
+        // 本番完了：非公開の記録と必ず同時に書く
+        function isFinish() {
+          return before().stage == 'playing' && after().stage == 'done'
+            && onlyChanged(['stage', 'stageAt'])
+            && getAfter(/databases/$(database)/documents/tournaments/$(tid)/records/$(pid)).data.attemptId == before().attemptId;
+        }
+
+        allow read: if signedIn();
+        allow create, delete: if isAdmin();
+        allow update: if isAdmin()
+          || (signedIn() && isOpen(tid)
+              && (isClaim()
+                  || (isMine() && (isPracticeStart() || isPracticeEnd()
+                      || isMainStart() || isInterrupted() || isFinish()))));
+      }
+
+      // ---------- 受付票：1つの端末が確保できる名前は1つ ----------
+      match /claims/{uid} {
+        allow get: if isAdmin() || (signedIn() && request.auth.uid == uid);
+        allow list, update, delete: if isAdmin();
+        allow create: if signedIn() && request.auth.uid == uid
+          && isOpen(tid)
+          && request.resource.data.keys().hasOnly(['pid', 'at'])
+          && request.resource.data.pid is string
+          && request.resource.data.at == request.time
+          && getAfter(/databases/$(database)/documents/tournaments/$(tid)/players/$(request.resource.data.pid)).data.claimUid == uid;
+      }
+
+      // ---------- 本番記録（非公開）：読めるのは管理者だけ ----------
+      match /records/{pid} {
+        function player() {
+          return get(/databases/$(database)/documents/tournaments/$(tid)/players/$(pid)).data;
+        }
+        function playerAfter() {
+          return getAfter(/databases/$(database)/documents/tournaments/$(tid)/players/$(pid)).data;
+        }
+        function validRecord() {
+          let r = request.resource.data;
+          let p = player();
+          return r.keys().hasOnly(['pid', 'uid', 'attemptId', 'cs', 'createdAt'])
+            && r.pid == pid
+            && r.uid == request.auth.uid
+            && p.claimUid == request.auth.uid
+            && p.stage == 'playing'
+            && r.attemptId == p.attemptId
+            && r.cs is int && r.cs >= 100 && r.cs <= 6000
+            && r.createdAt == request.time
+            // 開始してから実際に経過した時間より長い記録は受け付けない（1秒の余裕）
+            && r.cs * 10 <= request.time.toMillis() - p.startedAt.toMillis() + 1000;
+        }
+
+        allow read, update, delete: if isAdmin();
+        // 参加者は「新規作成」だけ。作成後の変更・削除・閲覧はできない
+        allow create: if signedIn() && isOpen(tid)
+          && validRecord()
+          && playerAfter().stage == 'done';
+      }
+
+      // 再挑戦で無効になった古い記録（管理者の控え）
+      match /voided/{id} {
+        allow read, write: if isAdmin();
+      }
+
+      // ---------- 発表用の結果：発表予定時刻を過ぎるまで管理者だけ ----------
+      match /results/{id} {
+        allow get: if isAdmin() || (signedIn() && isRevealed(tid));
+        allow list, write: if isAdmin();
+      }
+    }
+
+    // ここに書いていない場所は、すべて読み書き禁止（既定の動作）
+  }
+}
